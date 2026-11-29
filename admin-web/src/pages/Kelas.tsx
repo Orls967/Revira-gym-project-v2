@@ -38,6 +38,19 @@ interface ClassSchedule {
   min_participants: number | null;
 }
 
+type CancellationSchedule = Pick<ClassSchedule, 'id' | 'status' | 'schedule_date' | 'start_time'>;
+type CancelCheck = 'unknown' | 'status';
+
+interface CancelContext {
+  id: number;
+  check: CancelCheck | null;
+  blocked: boolean;
+  controller: AbortController;
+}
+
+const CANCEL_REQUEST_TIMEOUT = 10000;
+const CANCEL_UNCERTAIN = 'Hasil pembatalan belum diketahui. Periksa status sesi sebelum mencoba lagi.';
+
 interface PaginationMeta {
   current_page: number;
   last_page: number;
@@ -88,12 +101,54 @@ function extractApiErrorMessage(err: unknown, fallback: string): string {
   return apiErr.response?.data?.message || fallback;
 }
 
-// Parse tanggal YYYY-MM-DD + jam HH:MM(:SS) secara eksplisit pada zona waktu WITA (+08:00)
-function parseWitaDateTimeMs(dateStr: string, timeStr: string): number {
-  if (!dateStr || !timeStr) return Number.NaN;
-  const cleanTime = timeStr.trim();
-  const fullTime = /^\d{2}:\d{2}$/.test(cleanTime) ? `${cleanTime}:00` : cleanTime;
-  return new Date(`${dateStr.trim()}T${fullTime}+08:00`).getTime();
+// Parse tanggal YYYY-MM-DD + jam HH:MM secara eksplisit pada zona waktu WITA (+08:00)
+function parseWitaDateTimeMs(date: string, time: string): number {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time)) {
+    return Number.NaN;
+  }
+
+  const start = new Date(`${date}T${time}:00+08:00`);
+  // Date normalizes calendar overflows such as February 30.
+  if (!Number.isFinite(start.getTime())) return Number.NaN;
+  const wita = new Date(start.getTime() + 8 * 60 * 60 * 1000);
+  return wita.toISOString().slice(0, 10) === date ? start.getTime() : Number.NaN;
+}
+
+function currentTimeMs(): number {
+  return Date.now();
+}
+
+function canCancelSchedule(schedule: CancellationSchedule, now: number): boolean {
+  return schedule.status === 'scheduled' &&
+    now < parseWitaDateTimeMs(schedule.schedule_date, schedule.start_time);
+}
+
+function isTargetSchedule(value: unknown, id: number): value is CancellationSchedule {
+  if (typeof value !== 'object' || value === null) return false;
+  const schedule = value as Partial<CancellationSchedule>;
+  return schedule.id === id &&
+    (schedule.status === 'scheduled' || schedule.status === 'ongoing' ||
+      schedule.status === 'completed' || schedule.status === 'cancelled') &&
+    typeof schedule.schedule_date === 'string' && typeof schedule.start_time === 'string';
+}
+
+async function fetchMasterCollection<T>(endpoint: string, signal: AbortSignal): Promise<T[]> {
+  const records: T[] = [];
+  let lastPage = 1;
+
+  for (let page = 1; page <= lastPage; page += 1) {
+    const { data } = await api.get(endpoint, { params: { page, per_page: 100 }, signal });
+    const meta = data?.meta;
+    if (!Array.isArray(data?.data) || meta?.current_page !== page ||
+        !Number.isSafeInteger(meta?.last_page) || meta.last_page < 1) {
+      throw new Error('Format paginasi data kelas atau instruktur tidak valid.');
+    }
+    // Snapshot the first page's bound. Later responses can shorten that bound.
+    lastPage = page === 1 ? meta.last_page : Math.min(lastPage, meta.last_page);
+    records.push(...data.data);
+  }
+
+  return records;
 }
 
 function formatDateWita(dateStr: string): string {
@@ -167,38 +222,73 @@ export default function Kelas() {
   // --- STATE MODAL BATAL JADWAL (SCRUM-95 / B9) ---
   const [cancellingSchedule, setCancellingSchedule] = useState<ClassSchedule | null>(null);
   const [cancelReason, setCancelReason] = useState<string>('');
-  const [cancelError, setCancelError] = useState<string>('');
-  const [isCancelling, setIsCancelling] = useState<boolean>(false);
+  const [cancelError, setCancelError] = useState('');
+  const [cancelReasonError, setCancelReasonError] = useState('');
+  const [cancelNotice, setCancelNotice] = useState('');
+  const [cancelNeedsCheck, setCancelNeedsCheck] = useState(false);
+  const [cancelBlocked, setCancelBlocked] = useState(false);
+  const [cancelDetails, setCancelDetails] = useState<CancellationSchedule | null>(null);
+  const [isCancelling, setIsCancelling] = useState(false);
+  const cancelContextRef = useRef<CancelContext | null>(null);
+  const cancelLockRef = useRef(false);
+  const unresolvedCancelsRef = useRef(new Map<number, CancelCheck>());
 
-  // Refs untuk AbortController mencegah race condition
+  const masterAbortRef = useRef<AbortController | null>(null);
   const scheduleAbortRef = useRef<AbortController | null>(null);
   const scheduleSeqRef = useRef<number>(0);
 
-  // Perbarui jam lokal setiap 15 detik agar aturan B9 selalu akurat di layar
+  const liveCancelSchedule = cancelDetails ??
+    schedules.find((schedule) => schedule.id === cancellingSchedule?.id) ?? cancellingSchedule;
+  const cancelReasonLength = Array.from(cancelReason.trim()).length;
+  const displayedReasonError = cancelReasonError ||
+    (cancelReasonLength > 255 ? 'Alasan pembatalan maksimal 255 karakter.' : '');
+
   useEffect(() => {
-    const timer = setInterval(() => {
-      setNowMs(Date.now());
-    }, 15000);
-    return () => clearInterval(timer);
+    const updateClock = () => setNowMs(Date.now());
+    window.addEventListener('focus', updateClock);
+    document.addEventListener('visibilitychange', updateClock);
+    return () => {
+      window.removeEventListener('focus', updateClock);
+      document.removeEventListener('visibilitychange', updateClock);
+    };
   }, []);
+
+  useEffect(() => {
+    const visibleSchedules = liveCancelSchedule ? [...schedules, liveCancelSchedule] : schedules;
+    const nextStart = visibleSchedules.reduce((earliest, schedule) => {
+      const start = parseWitaDateTimeMs(schedule.schedule_date, schedule.start_time);
+      return canCancelSchedule(schedule, nowMs) ? Math.min(earliest, start) : earliest;
+    }, Infinity);
+    if (!Number.isFinite(nextStart)) return;
+
+    const delay = Math.min(Math.max(nextStart - Date.now(), 0), 2147483647);
+    const timer = window.setTimeout(() => setNowMs(Date.now()), delay);
+    return () => window.clearTimeout(timer);
+  }, [schedules, liveCancelSchedule, nowMs]);
 
   // --- FETCH MASTER DATA (KELAS & INSTRUKTUR) DARI API ASLI ---
   const fetchMasterData = useCallback(async () => {
+    masterAbortRef.current?.abort();
+    const controller = new AbortController();
+    masterAbortRef.current = controller;
+    const { signal } = controller;
+
     setIsLoadingMaster(true);
     setMasterError('');
     try {
-      const [clsRes, instRes] = await Promise.all([
-        api.get('/admin/classes', { params: { per_page: 100 } }),
-        api.get('/admin/instructors', { params: { per_page: 100 } }),
+      const [classes, instructors] = await Promise.all([
+        fetchMasterCollection<GymClass>('/admin/classes', signal),
+        fetchMasterCollection<Instructor>('/admin/instructors', signal),
       ]);
-      setClasses(Array.isArray(clsRes.data?.data) ? clsRes.data.data : []);
-      setInstructors(Array.isArray(instRes.data?.data) ? instRes.data.data : []);
+      if (signal.aborted) return;
+      setClasses(classes);
+      setInstructors(instructors);
     } catch (err: unknown) {
-      setMasterError(
-        extractApiErrorMessage(err, 'Gagal memuat data kelas dan instruktur dari server.')
-      );
+      if (signal.aborted) return;
+      setMasterError(extractApiErrorMessage(err, 'Gagal memuat data kelas dan instruktur dari server.'));
+      controller.abort();
     } finally {
-      setIsLoadingMaster(false);
+      if (masterAbortRef.current === controller) setIsLoadingMaster(false);
     }
   }, []);
 
@@ -224,10 +314,13 @@ export default function Kelas() {
         return;
       }
 
-      const rawList = Array.isArray(res.data?.data) ? res.data.data : [];
+      const rawList = Array.isArray(res.data?.data) ? (res.data.data as ClassSchedule[]) : [];
       const rawMeta = res.data?.meta;
 
-      setSchedules(rawList as ClassSchedule[]);
+      setSchedules(rawList);
+      setCancelDetails((previous) => previous
+        ? rawList.find((schedule) => schedule.id === previous.id) ?? previous
+        : previous);
       setNowMs(Date.now());
 
       if (rawMeta && typeof rawMeta === 'object') {
@@ -271,10 +364,14 @@ export default function Kelas() {
 
   useEffect(() => {
     return () => {
-      if (scheduleAbortRef.current) {
-        scheduleAbortRef.current.abort();
-        scheduleAbortRef.current = null;
-      }
+      masterAbortRef.current?.abort();
+      masterAbortRef.current = null;
+      scheduleAbortRef.current?.abort();
+      scheduleAbortRef.current = null;
+      scheduleSeqRef.current += 1;
+      cancelContextRef.current?.controller.abort();
+      cancelContextRef.current = null;
+      cancelLockRef.current = false;
     };
   }, []);
 
@@ -381,71 +478,170 @@ export default function Kelas() {
     }
   };
 
-  // --- HANDLER BATALKAN JADWAL (PATCH /api/v1/admin/class-schedules/{id}/status - SCRUM-94 & SCRUM-95) ---
+  // --- HANDLER BATALKAN JADWAL (SCRUM-94 & SCRUM-95) ---
   const openCancelModal = (schedule: ClassSchedule) => {
+    if (cancelLockRef.current || cancelContextRef.current) return;
+    const now = currentTimeMs();
+    setNowMs(now);
+    if (!canCancelSchedule(schedule, now)) return;
+
+    const pendingCheck = unresolvedCancelsRef.current.get(schedule.id) ?? null;
+    cancelContextRef.current = {
+      id: schedule.id,
+      check: pendingCheck,
+      blocked: false,
+      controller: new AbortController(),
+    };
     setCancellingSchedule(schedule);
+    setCancelDetails(null);
     setCancelReason('');
-    setCancelError('');
+    setCancelError(pendingCheck === 'unknown' ? CANCEL_UNCERTAIN : '');
+    setCancelReasonError('');
+    setCancelNotice(pendingCheck ? 'Periksa status terbaru sesi sebelum melanjutkan.' : '');
+    setCancelNeedsCheck(Boolean(pendingCheck));
+    setCancelBlocked(false);
   };
 
   const closeCancelModal = () => {
-    if (isCancelling) return;
+    if (cancelLockRef.current) return;
+    cancelContextRef.current = null;
     setCancellingSchedule(null);
-    setCancelReason('');
-    setCancelError('');
+  };
+
+  const reconcileCancel = async (context: CancelContext, check: CancelCheck) => {
+    context.check = check;
+    unresolvedCancelsRef.current.set(context.id, check);
+    setCancelNeedsCheck(true);
+    if (check === 'unknown') setCancelError(CANCEL_UNCERTAIN);
+
+    try {
+      const { data } = await api.get(`/admin/class-schedules/${context.id}`, {
+        signal: context.controller.signal,
+        timeout: CANCEL_REQUEST_TIMEOUT,
+      });
+      if (cancelContextRef.current !== context) return;
+      if (!isTargetSchedule(data?.data, context.id)) throw new Error('Invalid schedule detail');
+
+      const latest = data.data;
+      const now = currentTimeMs();
+      unresolvedCancelsRef.current.delete(context.id);
+      context.check = null;
+      context.blocked = check === 'status' || !canCancelSchedule(latest, now);
+      setNowMs(now);
+      setCancelDetails(latest);
+      setCancelNeedsCheck(false);
+      setCancelBlocked(context.blocked);
+
+      if (latest.status === 'cancelled') {
+        setCancelNotice('Status server: sesi sudah dibatalkan. Jumlah booking yang dibatalkan tidak tersedia.');
+      } else if (check === 'unknown') {
+        setCancelNotice(context.blocked
+          ? 'Status terbaru sesi tidak mengizinkan pembatalan.'
+          : 'Status server: sesi masih terjadwal dan dapat dibatalkan. Anda dapat mencoba lagi.');
+      }
+      if (check === 'unknown') setCancelError('');
+      void fetchSchedules(schedulePage);
+    } catch {
+      if (cancelContextRef.current === context) {
+        setCancelNotice('Status sesi belum dapat diperiksa. Pilih Cek ulang status untuk mencoba lagi.');
+      }
+    }
+  };
+
+  const releaseCancelLock = (context: CancelContext) => {
+    if (cancelContextRef.current !== context) return;
+    cancelLockRef.current = false;
+    setIsCancelling(false);
+  };
+
+  const handleRecheckCancel = async () => {
+    const context = cancelContextRef.current;
+    if (!context?.check || cancelLockRef.current) return;
+    cancelLockRef.current = true;
+    setIsCancelling(true);
+    setCancelNotice('');
+    try {
+      await reconcileCancel(context, context.check);
+    } finally {
+      releaseCancelLock(context);
+    }
   };
 
   const handleCancelSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!cancellingSchedule || isCancelling) return;
+    const context = cancelContextRef.current;
+    if (!context || cancelLockRef.current || context.check || context.blocked ||
+        !cancellingSchedule || liveCancelSchedule?.id !== context.id) return;
+
+    const now = currentTimeMs();
+    setNowMs(now);
+    if (!canCancelSchedule(liveCancelSchedule, now)) return;
 
     const trimmedReason = cancelReason.trim();
-    if (!trimmedReason) {
-      setCancelError('Alasan pembatalan wajib diisi.');
-      return;
-    }
-    if (trimmedReason.length > 255) {
-      setCancelError('Alasan pembatalan maksimal 255 karakter.');
+    if (!trimmedReason || cancelReasonLength > 255) {
+      setCancelReasonError(!trimmedReason
+        ? 'Alasan pembatalan wajib diisi.'
+        : 'Alasan pembatalan maksimal 255 karakter.');
       return;
     }
 
-    const targetSchedule = cancellingSchedule;
+    cancelLockRef.current = true;
     setIsCancelling(true);
     setCancelError('');
+    setCancelReasonError('');
+    setCancelNotice('');
+    setBanner(null);
 
     try {
-      const res = await api.patch(
-        `/admin/class-schedules/${targetSchedule.id}/status`,
-        {
-          status: 'cancelled',
-          cancel_reason: trimmedReason,
-        }
+      const { data } = await api.patch(
+        `/admin/class-schedules/${context.id}/status`,
+        { status: 'cancelled', cancel_reason: trimmedReason },
+        { timeout: CANCEL_REQUEST_TIMEOUT },
       );
+      if (cancelContextRef.current !== context) return;
 
-      const cancelledCount = Number(res.data?.meta?.cancelled_bookings_count ?? 0);
+      if (!isTargetSchedule(data?.data, context.id) || data.data.status !== 'cancelled') {
+        await reconcileCancel(context, 'unknown');
+        return;
+      }
 
-      setCancellingSchedule(null);
-      setCancelReason('');
+      const count: unknown = data.meta?.cancelled_bookings_count;
+      const impact = typeof count === 'number' && Number.isSafeInteger(count) && count >= 0
+        ? `${count} booking member ikut dibatalkan.`
+        : 'Jumlah booking yang dibatalkan tidak tersedia.';
       setBanner({
         type: 'success',
-        message: `Jadwal "${targetSchedule.class_name}" berhasil dibatalkan. ${cancelledCount} booking member ikut dibatalkan.`,
+        message: `Jadwal "${cancellingSchedule.class_name}" berhasil dibatalkan. ${impact}`,
       });
-
-      await fetchSchedules(schedulePage);
+      releaseCancelLock(context);
+      closeCancelModal();
+      void fetchSchedules(schedulePage);
     } catch (err: unknown) {
-      const apiErr = err as ApiErrorShape;
-      const status = apiErr.response?.status;
-      const errMsg = extractApiErrorMessage(err, 'Gagal membatalkan jadwal.');
+      if (cancelContextRef.current !== context) return;
+      const { response } = err as ApiErrorShape;
+      const status = response?.status;
 
-      // Langkah 3: Tangani HTTP 422 (mis. sesi sudah dimulai atau status sudah berubah di server)
-      if (status === 422) {
-        setCancelError(errMsg);
-        await fetchSchedules(schedulePage);
-      } else {
-        setCancelError(errMsg);
+      if (status === undefined || status === 408 || status >= 500) {
+        await reconcileCancel(context, 'unknown');
+        return;
+      }
+
+      const errors = response?.data?.errors;
+      const reasonError = status === 422 ? errors?.cancel_reason?.[0] : undefined;
+      const statusError = status === 422 ? errors?.status?.[0] : undefined;
+      if (reasonError) setCancelReasonError(reasonError);
+      if (statusError || !reasonError) {
+        setCancelError(statusError ?? extractApiErrorMessage(err, 'Gagal membatalkan jadwal.'));
+      }
+      if (status === 422 && (statusError || !reasonError)) {
+        await reconcileCancel(context, 'status');
+      } else if (status === 404) {
+        context.blocked = true;
+        setCancelBlocked(true);
+        void fetchSchedules(schedulePage);
       }
     } finally {
-      setIsCancelling(false);
+      releaseCancelLock(context);
     }
   };
 
@@ -496,6 +692,7 @@ export default function Kelas() {
           ) : (
             <button
               type="button"
+              disabled={isLoadingMaster || Boolean(masterError)}
               onClick={() => {
                 const firstActiveClassId = classes.find((c) => c.is_active)?.id || 0;
                 const firstActiveInstId = instructors.find((i) => i.is_active)?.id || 0;
@@ -672,6 +869,14 @@ export default function Kelas() {
       {/* ================= KONTEN TAB JADWAL SESI (SCRUM-95) ================= */}
       {activeTab === 'jadwal' && (
         <>
+          {masterError && (
+            <div role="alert" className="mb-4 rounded-md border border-red-500/40 p-4 text-sm text-red-400">
+              {masterError}{' '}
+              <button type="button" onClick={fetchMasterData} className="font-bold underline">
+                Coba Lagi Muat Kelas &amp; Instruktur
+              </button>
+            </div>
+          )}
           {isLoadingSchedules ? (
             <div className="space-y-3">
               {[...Array(5)].map((_, idx) => (
@@ -725,8 +930,8 @@ export default function Kelas() {
 
                         // B9: Sesi yang sudah dimulai atau selesai tidak boleh dibatalkan
                         const startMs = parseWitaDateTimeMs(s.schedule_date, s.start_time);
+                        const canCancel = canCancelSchedule(s, nowMs);
                         const hasStarted = Number.isFinite(startMs) && nowMs >= startMs;
-                        const canCancel = s.status === 'scheduled' && !hasStarted;
 
                         return (
                           <tr
@@ -813,9 +1018,10 @@ export default function Kelas() {
 
                             {/* Aksi (B9: Tombol Batal disembunyikan bila sesi sudah dimulai atau selesai) */}
                             <td className="px-6 py-4 text-right whitespace-nowrap space-x-2">
-                              {s.status === 'scheduled' && !hasStarted && (
+                              {s.status === 'scheduled' && (
                                 <button
                                   type="button"
+                                  disabled={isLoadingMaster || Boolean(masterError)}
                                   onClick={() => {
                                     setScheduleForm({
                                       id: s.id,
@@ -1116,10 +1322,17 @@ export default function Kelas() {
         {cancellingSchedule && (
           <form onSubmit={handleCancelSchedule} className="space-y-4">
             {cancelError && (
-              <div className="bg-red-500/10 border border-red-500/30 text-red-400 p-3 rounded-md text-sm">
+              <div role="alert" className="bg-red-500/10 border border-red-500/30 text-red-400 p-3 rounded-md text-sm">
                 {cancelError}
               </div>
             )}
+            {cancelNotice && <p role="status" className="text-sm text-zinc-300">{cancelNotice}</p>}
+            {!cancelBlocked && !cancelNeedsCheck && liveCancelSchedule &&
+              !canCancelSchedule(liveCancelSchedule, nowMs) && (
+                <p role="status" className="text-sm text-amber-300">
+                  Sesi sudah dimulai atau tidak memenuhi syarat pembatalan.
+                </p>
+              )}
 
             {/* Ringkasan Sesi */}
             <div className="bg-zinc-950 border border-zinc-800 rounded-lg p-3.5 text-sm space-y-1">
@@ -1145,6 +1358,7 @@ export default function Kelas() {
                   : 'bg-zinc-950 border-zinc-800 text-zinc-300'
               }`}
             >
+              <p className="mb-1 font-medium">Perkiraan dampak saat dialog dibuka</p>
               {cancellingSchedule.participants_count > 0 ? (
                 <>
                   <span className="font-bold text-amber-400">
@@ -1163,31 +1377,39 @@ export default function Kelas() {
 
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="block text-sm font-medium text-zinc-300">
+                <label htmlFor="cancel-reason" className="block text-sm font-medium text-zinc-300">
                   Alasan Pembatalan <span className="text-red-400">*</span>
                 </label>
                 <span
                   className={`text-xs ${
-                    cancelReason.length > 255
+                    cancelReasonLength > 255
                       ? 'text-red-400 font-bold'
                       : 'text-zinc-500'
                   }`}
                 >
-                  {cancelReason.length}/255
+                  {cancelReasonLength}/255
                 </span>
               </div>
               <textarea
                 required
                 rows={3}
-                maxLength={255}
+                id="cancel-reason"
+                aria-invalid={Boolean(displayedReasonError)}
+                aria-describedby={displayedReasonError ? 'cancel-reason-error' : undefined}
+                disabled={isCancelling || cancelBlocked}
                 value={cancelReason}
                 onChange={(e) => {
                   setCancelReason(e.target.value);
-                  if (cancelError) setCancelError('');
+                  if (cancelReasonError) setCancelReasonError('');
                 }}
                 placeholder="Contoh: Jumlah peserta belum memenuhi kuota minimum..."
                 className="w-full px-3 py-2 bg-zinc-950 border border-zinc-700 rounded-md text-white text-sm focus:outline-none focus:ring-amber-400 focus:border-amber-400"
               />
+               {displayedReasonError && (
+                <p id="cancel-reason-error" role="alert" className="mt-1 text-sm text-red-400">
+                  {displayedReasonError}
+                </p>
+               )}
             </div>
 
             <div className="pt-3 flex justify-end space-x-3">
@@ -1199,16 +1421,26 @@ export default function Kelas() {
               >
                 Kembali
               </button>
+              {cancelNeedsCheck && (
+                <button
+                  type="button"
+                  disabled={isCancelling}
+                  onClick={handleRecheckCancel}
+                  className="px-4 py-2 bg-zinc-800 text-white rounded-md font-medium disabled:opacity-50"
+                >
+                  {isCancelling ? 'Memeriksa status...' : 'Cek ulang status'}
+                </button>
+              )}
               <button
                 type="submit"
                 disabled={
-                  isCancelling ||
-                  cancelReason.trim().length === 0 ||
-                  cancelReason.trim().length > 255
+                  isCancelling || cancelNeedsCheck || cancelBlocked || !liveCancelSchedule ||
+                  !canCancelSchedule(liveCancelSchedule, nowMs) ||
+                  cancelReasonLength === 0 || cancelReasonLength > 255
                 }
                 className="px-4 py-2 text-sm font-bold bg-red-500 hover:bg-red-600 text-white rounded-md transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                {isCancelling ? 'Membatalkan...' : 'Konfirmasi Batal'}
+                {isCancelling && !cancelNeedsCheck ? 'Membatalkan...' : 'Konfirmasi Batal'}
               </button>
             </div>
           </form>
