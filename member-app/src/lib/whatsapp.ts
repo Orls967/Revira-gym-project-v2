@@ -7,16 +7,19 @@ export interface WhatsAppData {
   packageName?: string;
 }
 
-const ADMIN_WA_NUMBER = process.env.EXPO_PUBLIC_ADMIN_WA_NUMBER?.replace(
-  /\D/g,
-  ""
-);
+const configuredNumber = process.env.EXPO_PUBLIC_ADMIN_WA_NUMBER?.trim() ?? "";
+const digits = configuredNumber.replace(/\D/g, "");
+// Accept a formatted international number while rejecting placeholders and local prefixes.
+const adminNumber =
+  /^\+?[\d\s().-]+$/.test(configuredNumber) && /^[1-9]\d{6,14}$/.test(digits)
+    ? digits
+    : null;
 
 export function buildWaLink(
   context: WhatsAppContext,
   data: WhatsAppData = {}
 ): string | null {
-  if (!ADMIN_WA_NUMBER) {
+  if (!adminNumber) {
     return null;
   }
 
@@ -31,7 +34,7 @@ export function buildWaLink(
     case "schedule":
     case "session":
       message = `Halo Admin Revira Gym, saya ingin bertanya mengenai kelas ${
-        data.className ?? ""
+        data.className?.trim() || "ini"
       }${data.date ? ` pada ${data.date}` : ""}${
         data.sessionTime ? ` pukul ${data.sessionTime}` : ""
       }.`;
@@ -39,10 +42,10 @@ export function buildWaLink(
 
     case "membership":
       message = `Halo Admin Revira Gym, saya ingin bertanya mengenai ${
-        data.packageName ?? "paket membership"
+        data.packageName?.trim() || "paket membership"
       } dan ingin melakukan pendaftaran atau perpanjangan membership.`;
       break;
   }
 
-  return `https://wa.me/${ADMIN_WA_NUMBER}?text=${encodeURIComponent(message)}`;
+  return `https://wa.me/${adminNumber}?text=${encodeURIComponent(message)}`;
 }
