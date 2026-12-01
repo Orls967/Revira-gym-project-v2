@@ -22,6 +22,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import api from "@/lib/api";
 import { getToken } from "@/lib/auth";
 import { useAuth } from "@/context/AuthContext";
+import { ChatAdminButton } from "@/components/ChatAdminButton";
 import { ParticipantCounter } from "@/components/ParticipantCounter";
 import { StatusBadge, ScheduleStatus } from "@/components/StatusBadge";
 import {
@@ -1705,6 +1706,15 @@ export default function ScheduleDetailScreen() {
             )}
           </>
         )}
+        <ChatAdminButton
+          context="session"
+          data={{
+            className: schedule.title,
+            date: formattedDate,
+            sessionTime: `${schedule.start_time} - ${schedule.end_time} WITA`,
+          }}
+          className="mt-4"
+        />
       </ScrollView>
 
       {/* --- CUSTOM THEMED POPUP MODAL --- */}
